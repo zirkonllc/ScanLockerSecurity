@@ -168,9 +168,24 @@ private struct PairingPopoverStep: View {
     var line: String? = nil
     var problem: String? = nil
     var onBack: (() -> Void)? = nil
-    let first: DiscChoice
-    let second: DiscChoice
-    var third: DiscChoice? = nil
+    let tiles: [DiscChoice]
+    let stacks: Bool
+
+    init(title: String, line: String? = nil, problem: String? = nil, onBack: (() -> Void)? = nil,
+         first: DiscChoice, second: DiscChoice, third: DiscChoice? = nil) {
+        self.init(title: title, line: line, problem: problem, onBack: onBack,
+                  tiles: [first, second] + (third.map { [$0] } ?? []), stacks: third != nil)
+    }
+
+    init(title: String, line: String? = nil, problem: String? = nil, onBack: (() -> Void)? = nil,
+         tiles: [DiscChoice], stacks: Bool) {
+        self.title = title
+        self.line = line
+        self.problem = problem
+        self.onBack = onBack
+        self.tiles = tiles
+        self.stacks = stacks
+    }
 
     static let radioLine = "Both devices must pick the same one."
 
@@ -198,16 +213,14 @@ private struct PairingPopoverStep: View {
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityHidden(problem == nil && line == nil)
-            if let third {
+            LocalNetworkSettingsButton(words: problem)
+            if stacks {
                 VStack(spacing: 10) {
-                    Self.stacked(first)
-                    Self.stacked(second)
-                    Self.stacked(third)
+                    ForEach(tiles.indices, id: \.self) { Self.stacked(tiles[$0]) }
                 }
             } else {
                 HStack(alignment: .top, spacing: 10) {
-                    first
-                    second
+                    ForEach(tiles.indices, id: \.self) { tiles[$0] }
                 }
             }
         }
@@ -222,15 +235,65 @@ struct PairingRadioPopover: View {
     var remote: Bool = true
     var remoteLine: String = ""
     var current: PairingRadio? = nil
+    var speeds: Bool = false
     let onPick: (PairingRadio) -> Void
 
     var body: some View {
         let (wiFi, bluetooth) = PairingRadio.tiles(current: current, onPick: onPick)
+        let internet = PairingRadio.remoteTile(enabled: remote, line: remoteLine,
+                                               current: current == .remote, onPick: onPick)
         PairingPopoverStep(title: "Select Connection Method", line: PairingPopoverStep.radioLine,
-                           problem: problem, first: wiFi, second: bluetooth,
-                           third: PairingRadio.remoteTile(enabled: remote, line: remoteLine,
-                                                          current: current == .remote,
-                                                          onPick: onPick))
+                           problem: problem, first: paced(wiFi, fast: true),
+                           second: paced(bluetooth, fast: false),
+                           third: paced(internet, fast: false))
+    }
+
+    private func paced(_ tile: DiscChoice, fast: Bool) -> DiscChoice {
+        guard speeds else { return tile }
+        var tile = tile
+        tile.trailing = fast ? "Fast" : "Slow"
+        if fast { tile.trailingTint = VaultTheme.wifiBlue }
+        return tile
+    }
+}
+
+struct ReceiveRadioPopover: View {
+    let onClose: (PairingRadio) -> Void
+
+    @AppStorage(StandingReceive.wifiSwitchKey) private var wifiOn = false
+    @AppStorage(StandingReceive.switchKey) private var bluetoothOn = false
+    @AppStorage(StandingReceive.internetSwitchKey) private var internetOn = false
+
+    static let line = "Select the same network as the sending device."
+
+    var body: some View {
+        let (wiFi, bluetooth) = PairingRadio.tiles { press($0) }
+        let internet = PairingRadio.remoteTile(enabled: true) { press($0) }
+        PairingPopoverStep(title: "Select Connection Method", line: Self.line,
+                           tiles: [wiFi, bluetooth, internet].map { live($0) },
+                           stacks: true)
+    }
+
+    private func live(_ tile: DiscChoice) -> DiscChoice {
+        var tile = tile
+        tile.enabled = true
+        return tile
+    }
+
+    private func press(_ radio: PairingRadio) {
+        switch radio {
+        case .wiFi:
+            LocalVaultLink.noteLocalNetworkAsked()
+            wifiOn = true
+            StandingReceive.shared.wifiSettingMoved()
+        case .nearby:
+            bluetoothOn = true
+            StandingReceive.shared.settingMoved()
+        case .remote:
+            internetOn = true
+            StandingReceive.shared.internetSettingMoved()
+        }
+        onClose(radio)
     }
 }
 

@@ -159,6 +159,19 @@ enum EnclaveKeyWrap {
 }
 
 enum KeychainGeneric {
+#if DEBUG
+    static var testCalls = 0
+    static var testFailCall: Int?
+    static var testStopCall: Int?
+
+    private static func testSeamRefuses() -> Bool {
+        guard testFailCall != nil || testStopCall != nil else { return false }
+        testCalls += 1
+        if let stop = testStopCall, testCalls >= stop { return true }
+        return testCalls == testFailCall
+    }
+#endif
+
     enum Read {
         case found(Data)
         case notFound
@@ -166,6 +179,9 @@ enum KeychainGeneric {
     }
 
     static func read(service: String, account: String) -> Read {
+        #if DEBUG
+        if testSeamRefuses() { return .unavailable }
+        #endif
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -214,6 +230,9 @@ enum KeychainGeneric {
     }
 
     static func add(service: String, account: String, data: Data) -> Added {
+        #if DEBUG
+        if testSeamRefuses() { return .refused }
+        #endif
         switch SecItemAdd(addAttributes(service: service, account: account, data: data) as CFDictionary, nil) {
         case errSecSuccess: return .stored
         case errSecDuplicateItem: return .duplicate
@@ -222,6 +241,9 @@ enum KeychainGeneric {
     }
 
     static func set(service: String, account: String, data: Data) -> Bool {
+        #if DEBUG
+        if testSeamRefuses() { return false }
+        #endif
         let status = SecItemAdd(addAttributes(service: service, account: account, data: data) as CFDictionary, nil)
         if status == errSecSuccess { return true }
         guard status == errSecDuplicateItem else { return false }
@@ -236,6 +258,9 @@ enum KeychainGeneric {
 
     @discardableResult
     static func delete(service: String, account: String) -> Bool {
+        #if DEBUG
+        if testSeamRefuses() { return false }
+        #endif
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -250,6 +275,9 @@ enum KeychainGeneric {
     }
 
     static func deleteService(_ service: String) -> Bool {
+        #if DEBUG
+        if testSeamRefuses() { return false }
+        #endif
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service

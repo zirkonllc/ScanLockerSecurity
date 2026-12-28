@@ -59,7 +59,15 @@ enum LockerSeal {
     static var usesSecureEnclave: Bool { SecureEnclave.isAvailable && seKeyPresent }
 
     private static var seKeyPresent = false
-    private static let service = (Bundle.main.bundleIdentifier ?? "Zirkon.ScanLocker") + ".locker"
+    static let service = (Bundle.main.bundleIdentifier ?? "Zirkon.ScanLocker") + ".locker"
+
+    static func seedK1() throws -> SymmetricKey {
+        try durableKeys().vaultFolder
+    }
+
+    static func seedK1Fresh() throws -> SymmetricKey {
+        try EnclaveKeyWrap.loadOrCreate(in: vaultFolderSlot, mintRefusedWhen: { true }).key
+    }
 
     static func save(id: UUID, payload: LockerPayload, inVaultFolder: Bool) throws -> Int {
         let data = try jsonEncoder.encode(payload)
@@ -85,8 +93,100 @@ enum LockerSeal {
     }
 
     @discardableResult
-    static func delete(id: UUID) -> Bool {
-        KeychainGeneric.delete(service: service, account: "item.\(id.uuidString)")
+    static func replace(id: UUID, payload: LockerPayload) throws -> Int {
+        let account = "item.\(id.uuidString)"
+        guard case .found(let current) = KeychainGeneric.read(service: service, account: account) else {
+            throw LockerError.keychainWriteFailed
+        }
+        let keys = try durableKeys()
+        guard let keyID = SealedEnvelope.keyID(in: current), let key = keys.ring[keyID] else {
+            throw LockerError.keychainWriteFailed
+        }
+        let data = try jsonEncoder.encode(payload)
+        guard data.count <= maxPlaintextBytes else {
+            throw LockerError.tooLarge
+        }
+        let sealed: Data
+        do {
+            sealed = try SealedEnvelope.seal(data, key: key, name: id.uuidString)
+        } catch {
+            throw LockerError.sealFailed
+        }
+        guard KeychainGeneric.set(service: service, account: account, data: sealed),
+              KeychainGeneric.get(service: service, account: account) == sealed else {
+            throw LockerError.keychainWriteFailed
+        }
+        forgetLastMeasured()
+        return sealed.count
+    }
+
+    private static let holdPrefix = "hold."
+
+    static func hold(id: UUID) throws {
+        let account = holdPrefix + id.uuidString
+        guard case .found(let sealed) = KeychainGeneric.read(service: service, account: "item.\(id.uuidString)"),
+              KeychainGeneric.addOnly(service: service, account: account, data: sealed) else {
+            throw LockerError.keychainWriteFailed
+        }
+        guard KeychainGeneric.get(service: service, account: account) == sealed else {
+            KeychainGeneric.delete(service: service, account: account)
+            throw LockerError.keychainWriteFailed
+        }
+    }
+
+    static func openHold(id: UUID) throws -> LockerPayload {
+        switch KeychainGeneric.read(service: service, account: holdPrefix + id.uuidString) {
+        case .found(let sealed):
+            let data = try decrypt(sealed, name: id.uuidString)
+            return try jsonDecoder.decode(LockerPayload.self, from: data)
+        case .notFound:
+            throw LockerError.missing
+        case .unavailable:
+            throw LockerError.keychainWriteFailed
+        }
+    }
+
+    @discardableResult
+    static func putBackHold(id: UUID) -> Bool {
+        let account = "item.\(id.uuidString)"
+        guard let sealed = KeychainGeneric.get(service: service, account: holdPrefix + id.uuidString),
+              KeychainGeneric.set(service: service, account: account, data: sealed),
+              KeychainGeneric.get(service: service, account: account) == sealed else {
+            return false
+        }
+        return KeychainGeneric.delete(service: service, account: holdPrefix + id.uuidString)
+    }
+
+    @discardableResult
+    static func dropHold(id: UUID) -> Bool {
+        KeychainGeneric.delete(service: service, account: holdPrefix + id.uuidString)
+    }
+
+    static func heldIDs() -> [UUID]? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let rows = result as? [[String: Any]] else { return nil }
+        var ids: [UUID] = []
+        for row in rows {
+            guard let account = row[kSecAttrAccount as String] as? String,
+                  account.hasPrefix(holdPrefix) else { continue }
+            guard let id = UUID(uuidString: String(account.dropFirst(holdPrefix.count))) else { return nil }
+            ids.append(id)
+        }
+        return ids
+    }
+
+    @discardableResult
+    static func delete(id: UUID, withHold: Bool = true) -> Bool {
+        let heldGone = withHold ? KeychainGeneric.delete(service: service, account: holdPrefix + id.uuidString) : true
+        return KeychainGeneric.delete(service: service, account: "item.\(id.uuidString)") && heldGone
     }
 
     static func sealedItemData(id: UUID) -> KeychainGeneric.Read {
@@ -128,6 +228,10 @@ enum LockerSeal {
     }
 
     static func storedBlobs() -> [VaultBoxRescue.Blob] {
+        listedBlobs() ?? []
+    }
+
+    static func listedBlobs() -> [VaultBoxRescue.Blob]? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -136,8 +240,10 @@ enum LockerSeal {
             kSecMatchLimit as String: kSecMatchLimitAll
         ]
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let rows = result as? [[String: Any]] else { return [] }
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess,
+              let rows = result as? [[String: Any]] else { return nil }
         return rows.compactMap { row in
             guard let account = row[kSecAttrAccount as String] as? String,
                   VaultBoxRescue.identifier(inAccount: account) != nil,
